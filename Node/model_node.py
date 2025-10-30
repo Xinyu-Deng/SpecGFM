@@ -44,22 +44,22 @@ class FeedForwardNetwork(nn.Module):
 
 class SpecLayer(nn.Module):
 
-    def __init__(self, nbases, ncombines, prop_dropout=0.0, norm='none'):
+    def __init__(self, nbases, prop_dropout=0.0, norm='none'):
         super(SpecLayer, self).__init__()
         self.prop_dropout = nn.Dropout(prop_dropout)
+        self.norm = None
+        # if norm == 'none': 
+        self.weight = nn.Parameter(torch.ones((1, nbases,1)))
+        # else:
+        #     self.weight = nn.Parameter(torch.empty((1, nbases, ncombines)))
+        #     nn.init.normal_(self.weight, mean=0.0, std=0.01)
 
-        if norm == 'none': 
-            self.weight = nn.Parameter(torch.ones((1, nbases, ncombines)))
-        else:
-            self.weight = nn.Parameter(torch.empty((1, nbases, ncombines)))
-            nn.init.normal_(self.weight, mean=0.0, std=0.01)
-
-        if norm == 'layer':    # Arxiv
-            self.norm = nn.LayerNorm(ncombines)
-        elif norm == 'batch':  # Penn
-            self.norm = nn.BatchNorm1d(ncombines)
-        else:                  # Others
-            self.norm = None 
+        # if norm == 'layer':    # Arxiv
+        #     self.norm = nn.LayerNorm(ncombines)
+        # elif norm == 'batch':  # Penn
+        #     self.norm = nn.BatchNorm1d(ncombines)
+        # else:                  # Others
+        #     self.norm = None 
 
     def forward(self, x):
         x = self.prop_dropout(x) * self.weight      # [N, m, d] * [1, m, d]
@@ -74,25 +74,22 @@ class SpecLayer(nn.Module):
 
 class Specformer(nn.Module):
 
-    def __init__(self, nclass, nfeat, nlayer=1, hidden_dim=128, nheads=1,
+    def __init__(self, nlayer=1, hidden_dim=128, nheads=1,
                 tran_dropout=0.0, feat_dropout=0.0, prop_dropout=0.0, norm='none'):
         super(Specformer, self).__init__()
 
         self.norm = norm
-        self.nfeat = nfeat
+        # self.nfeat = nfeat
         self.nlayer = nlayer
         self.nheads = nheads
         self.hidden_dim = hidden_dim
         
-        self.feat_encoder = nn.Sequential(
-            nn.Linear(nfeat, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, nclass),
-        )
+        # self.feat_encoder = nn.Sequential(
+        #     nn.Linear(nfeat, hidden_dim),
+        # )
 
         # for arxiv & penn
-        self.linear_encoder = nn.Linear(nfeat, hidden_dim)
-        self.classify = nn.Linear(hidden_dim, nclass)
+        # self.linear_encoder = nn.Linear(nfeat, hidden_dim)
 
         self.eig_encoder = SineEncoding(hidden_dim)
         self.decoder = nn.Linear(hidden_dim, nheads)
@@ -106,23 +103,15 @@ class Specformer(nn.Module):
 
         self.feat_dp1 = nn.Dropout(feat_dropout)
         self.feat_dp2 = nn.Dropout(feat_dropout)
-        if norm == 'none':
-            self.layers = nn.ModuleList([SpecLayer(nheads+1, nclass, prop_dropout, norm=norm) for i in range(nlayer)])
-        else:
-            self.layers = nn.ModuleList([SpecLayer(nheads+1, hidden_dim, prop_dropout, norm=norm) for i in range(nlayer)])
+        self.layers = nn.ModuleList([SpecLayer(nheads+1, prop_dropout, norm=norm) for i in range(nlayer)])
         
 
     def forward(self, e, u, x):
         N = e.size(0)
         ut = u.permute(1, 0)
-
-        if self.norm == 'none':
-            h = self.feat_dp1(x)
-            h = self.feat_encoder(h)
-            h = self.feat_dp2(h)
-        else:
-            h = self.feat_dp1(x)
-            h = self.linear_encoder(h)
+        h = x.clone()
+        h = self.feat_dp1(h)
+        # h = self.linear_encoder(h)
 
         eig = self.eig_encoder(e)   # [N, d]
 
@@ -133,21 +122,19 @@ class Specformer(nn.Module):
         ffn_eig = self.ffn_norm(eig)
         ffn_eig = self.ffn(ffn_eig)
         eig = eig + self.ffn_dropout(ffn_eig)
-
+        # spectral filters
         new_e = self.decoder(eig)   # [N, m]
 
         for conv in self.layers:
             basic_feats = [h]
-            utx = ut @ h
+            utx = ut @ h # frequency domain features
+            # learnable bases
             for i in range(self.nheads):
                 basic_feats.append(u @ (new_e[:, i].unsqueeze(1) * utx))  # [N, d]
             basic_feats = torch.stack(basic_feats, axis=1)                # [N, m, d]
-            h = conv(basic_feats)
+            h += conv(basic_feats)
 
-        if self.norm == 'none':
-            return h
-        else:
-            h = self.feat_dp2(h)
-            h = self.classify(h)
-            return h
+        h = self.feat_dp2(h)
+        return h
+
 

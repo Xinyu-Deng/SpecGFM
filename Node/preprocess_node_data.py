@@ -13,6 +13,11 @@ import torch
 from sklearn.preprocessing import label_binarize
 from ogb.nodeproppred.dataset_dgl import DglNodePropPredDataset
 from numpy.linalg import eig, eigh
+from scipy.sparse import csr_matrix, lil_matrix, vstack, coo_matrix, diags, eye
+from scipy.sparse.linalg import eigsh
+import warnings
+from utils import seed_everything
+
 
 
 def generate_signal_data():
@@ -21,7 +26,7 @@ def generate_signal_data():
     x = data['F'].astype(np.float32)
     m = data['mask']
 
-    A = sp.sparse.coo_matrix(A).todense()
+    A = coo_matrix(A).todense()
 
     D_vec = np.sum(A, axis=1).A1
     D_vec_invsqrt_corr = 1 / np.sqrt(D_vec)
@@ -52,27 +57,6 @@ def generate_signal_data():
     torch.save([e, u, x, y_rej, m],  'data/signal_rej.pt')
     torch.save([e, u, x, y_comb, m], 'data/signal_comb.pt')
 
-
-def normalize_graph(g):
-    g = np.array(g)
-    g = g + g.T
-    g[g > 0.] = 1.0
-    deg = g.sum(axis=1).reshape(-1)
-    deg[deg == 0.] = 1.0
-    deg = np.diag(deg ** -0.5)
-    adj = np.dot(np.dot(deg, g), deg)
-    L = np.eye(g.shape[0]) - adj
-    return L
-
-
-def eigen_decompositon(g):
-    "The normalized (unit “length”) eigenvectors, "
-    "such that the column v[:,i] is the eigenvector corresponding to the eigenvalue w[i]."
-    g = normalize_graph(g)
-    e, u = eigh(g)
-    return e, u
-
-
 def parse_index_file(filename):
     """Parse index file."""
     index = []
@@ -87,56 +71,20 @@ def feature_normalize(x):
     rowsum = np.clip(rowsum, 1, 1e10)
     return x / rowsum
 
-
-def load_data(dataset_str):
-    names = ['x', 'y', 'tx', 'ty', 'allx', 'ally', 'graph']
-    objects = []
-    for i in range(len(names)):
-        with open("node_raw_data/{}/ind.{}.{}".format(dataset_str, dataset_str, names[i]), 'rb') as f:
-            if sys.version_info > (3, 0):
-                objects.append(pkl.load(f, encoding='latin1'))
-            else:
-                objects.append(pkl.load(f))
-
-    x, y, tx, ty, allx, ally, graph = tuple(objects)
-    test_idx_reorder = parse_index_file("node_raw_data/{}/ind.{}.test.index".format(dataset_str, dataset_str))
-    test_idx_range = np.sort(test_idx_reorder)
-
-    if dataset_str == 'citeseer':
-        # Fix citeseer dataset (there are some isolated nodes in the graph)
-        # Find isolated nodes, add them as zero-vecs into the right position
-        test_idx_range_full = range(min(test_idx_reorder), max(test_idx_reorder)+1)
-        tx_extended = sp.sparse.lil_matrix((len(test_idx_range_full), x.shape[1]))
-        tx_extended[test_idx_range-min(test_idx_range), :] = tx
-        tx = tx_extended
-        ty_extended = np.zeros((len(test_idx_range_full), y.shape[1]))
-        ty_extended[test_idx_range-min(test_idx_range), :] = ty
-        ty = ty_extended
-
-    features = sp.sparse.vstack((allx, tx)).tolil()
-    features[test_idx_reorder, :] = features[test_idx_range, :]
-    adj = nx.adjacency_matrix(nx.from_dict_of_lists(graph))
-
-    labels = np.vstack((ally, ty))
-    labels[test_idx_reorder, :] = labels[test_idx_range, :]
-
-    return adj, features, labels
-
-
 def eig_dgl_adj_sparse(g, sm=0, lm=0):
     A = g.adj(scipy_fmt='csr')
     deg = np.array(A.sum(axis=0)).flatten()
-    D_ = sp.sparse.diags(deg ** -0.5)
+    D_ = diags(deg ** -0.5)
 
     A_ = D_.dot(A.dot(D_))
-    L_ = sp.sparse.eye(g.num_nodes()) - A_
+    L_ = eye(g.num_nodes()) - A_
 
     if sm > 0:
-        e1, u1 = sp.sparse.linalg.eigsh(L_, k=sm, which='SM', tol=1e-5)
+        e1, u1 = eigsh(L_, k=sm, which='SM', tol=1e-5)
         e1, u1 = map(torch.FloatTensor, (e1, u1))
 
     if lm > 0:
-        e2, u2 = sp.sparse.linalg.eigsh(L_, k=lm, which='LM', tol=1e-5)
+        e2, u2 = eigsh(L_, k=lm, which='LM', tol=1e-5)
         e2, u2 = map(torch.FloatTensor, (e2, u2))
 
     if sm > 0 and lm > 0:
@@ -175,115 +123,161 @@ def load_fb100_dataset():
     return g, node_feat, label
 
 
+def normalize_graph(g):
+    g = g + g.T
+    g[g > 0.] = 1.0
+    deg = g.sum(axis=1).reshape(-1)
+    deg[deg == 0.] = 1.0 # avoid div 0
+    deg = np.diag(deg ** -0.5)
+    adj = np.dot(np.dot(deg, g), deg)
+    L = np.eye(g.shape[0]) - adj
+    return L
+
+# 全部整合到eigen_decompositon中
+def eigen_decomposition(adj):
+    "The normalized (unit “length”) eigenvectors, "
+    "such that the column v[:,i] is the eigenvector corresponding to the eigenvalue w[i]."
+    adj = adj.toarray()
+    adj = normalize_graph(adj)
+    e, u = eigh(adj)
+    e_low = e[:1000]
+    e_high = e[-1000:]
+    u_low = u[:, :1000]
+    u_high = u[:, -1000:]
+    e = np.concatenate((e_low, e_high), axis=0)
+    u = np.concatenate((u_low, u_high), axis=1)
+    return e, u
+
+def eigen_decomposition_mini(g):
+    g = normalize_graph(g)
+    e, u = eigh(g)
+    return e, u
+
+def eigen_decomposition_dense(adj, add_self_loop=True, regularize=1e-6):
+    num_nodes = adj.shape[0]
+    adj = adj.toarray()
+    if add_self_loop:
+        adj = adj + np.eye(adj.shape[0])
+    adj = adj + adj.T
+    adj[adj > 0.] = 1.0 # binarize
+    deg = np.sum(adj, axis=1).flatten()
+    deg_safe = np.maximum(deg, regularize)
+    D_inv_sqrt = np.diag(np.power(deg_safe, -0.5))
+    adj_norm = D_inv_sqrt @ adj @ D_inv_sqrt
+    L = np.eye(num_nodes) - adj_norm
+    # regularize
+    e, u = eigh(L)
+    e = np.clip(e, 0.0, None)
+    k = 1000
+    if num_nodes > 2 * k:
+        e_sm = e[:k]
+        u_sm = u[:, :k]
+        e_lm = e[-k:]
+        u_lm = u[:, -k:]
+        e_out = np.concatenate((e_sm, e_lm), axis=0)
+        u_out = np.concatenate((u_sm, u_lm), axis=1)
+    else:
+        e_out, u_out = e, u
+
+    return e_out, u_out
+
+def eigen_decomposition_sparse(adj, add_self_loop=True, regularize=1e-6):
+    num_nodes = adj.shape[0]
+    adj = adj.tocsr()
+    
+    adj = adj.maximum(adj.T) 
+    adj.setdiag(0)  
+    adj.eliminate_zeros()
+
+    if add_self_loop:
+        adj.setdiag(1)
+
+    adj.data[:] = 1.0
+    deg = np.array(adj.sum(axis=1)).flatten()
+    deg_safe = np.maximum(deg, regularize)
+    D_inv_sqrt = diags(np.power(deg_safe, -0.5))
+    adj_norm = D_inv_sqrt @ adj @ D_inv_sqrt
+    L = eye(num_nodes) - adj_norm
+    # regularize
+    L = L + regularize * eye(num_nodes)
+    e_sm, u_sm = eigsh(L, k=1000, which='SM', tol=1e-5)
+    print("Computed small eigenvalues/vectors.")
+    e_lm, u_lm = eigsh(L, k=1000, which='LM', tol=1e-5)
+    print("Computed large eigenvalues/vectors.")
+    e = np.concatenate((e_sm, e_lm), axis=0)
+    u = np.concatenate((u_sm, u_lm), axis=1)
+    e = np.clip(e, 0.0, None)
+    return e, u
+
+def load_data(dataset):
+    """
+    Loads input data from cora/citeseer
+    """
+    if dataset in ['cornell', 'texas', 'wisconsin', 'washington']:
+        dgl_graph = dgl.load_graphs(f'./node_raw_data/{dataset}/{dataset.capitalize()}.pt')[0][0]
+        edge_index = torch.stack(dgl_graph.edges())
+        labels = dgl_graph.ndata['label']
+    else:
+        data = torch.load(f'./node_raw_data/{dataset}/processed_data.pt')
+        edge_index = data.edge_index
+        labels = data.y
+
+    num_nodes = labels.size(0)
+
+    # build sparse adj matrix
+    adj = coo_matrix(
+        (np.ones(edge_index.shape[1]),  
+        (edge_index[0], edge_index[1])), 
+        shape=(num_nodes, num_nodes)
+    )
+    
+    return adj, labels
+
 def generate_node_data(dataset):
+    print(f'Generating data for {dataset}...')
+    adj, y = load_data(dataset)
+    print('adj:',adj.shape)
+    print('y:',y.shape)
+    if y.shape[0] < 50000:
+        e, u = eigen_decomposition_dense(adj)
+    else:
+        e, u = eigen_decomposition_sparse(adj)
+
+    e = torch.FloatTensor(e)
+    u = torch.FloatTensor(u)
+    y = torch.LongTensor(y)
+    x = torch.load('node_raw_data/{}/llmicl_class_aware_x.pt'.format(dataset))
+    print('x:',x.shape)
+    print('e:',e.shape)
+    print('u:',u.shape)
     
-    if dataset in ['cora', 'citeseer']:
-
-        adj, x, y = load_data(dataset)
-        adj = adj.todense()
-        x = x.todense()
-        x = feature_normalize(x)
-        e, u = eigen_decompositon(adj)
-
-        e = torch.FloatTensor(e)
-        u = torch.FloatTensor(u)
-        x = torch.FloatTensor(x)
-        y = torch.LongTensor(y)
-
-        torch.save([e, u, x, y],  'data/{}.pt'.format(dataset))
-
-    elif dataset in ['photo']:
-        data = np.load('node_raw_data/amazon_electronics_photo.npz', allow_pickle=True)
-        adj = sp.sparse.csr_matrix((data['adj_data'], data['adj_indices'], data['adj_indptr']), 
-                            shape=data['adj_shape']).toarray()
-        feat = sp.sparse.csr_matrix((data['attr_data'], data['attr_indices'], data['attr_indptr']), 
-                            shape=data['attr_shape']).toarray()
-        x = feature_normalize(feat)
-        y = data['labels']
-        e, u = eigen_decompositon(adj)
-
-        e = torch.FloatTensor(e)
-        u = torch.FloatTensor(u)
-        x = torch.FloatTensor(x)
-        y = torch.LongTensor(y)
-
-        torch.save([e, u, x, y],  'data/{}.pt'.format(dataset))
-
-    elif dataset in ['arxiv']:
-        data = DglNodePropPredDataset('ogbn-arxiv')
-        g = data[0][0]
-        g = dgl.add_reverse_edges(g)
-        g = dgl.to_simple(g)
-
-        e, u = eig_dgl_adj_sparse(g, sm=5000)
-        x = g.ndata['feat']
-        y = data[0][1]
-
-        torch.save([e, u, x, y],  'data/arxiv.pt')
-
-    elif dataset in ['penn']:
-        g, x, y = load_fb100_dataset()
-        g = dgl.add_reverse_edges(g)
-        g = dgl.to_simple(g)
-
-        e, u = eig_dgl_adj_sparse(g, sm=3000, lm=3000)
-
-        torch.save([e, u, x, y],  'data/penn.pt')
-
-    elif dataset in ['chameleon', 'squirrel', 'actor']:
-        edge_df = pd.read_csv('node_raw_data/{}/'.format(dataset) + 'out1_graph_edges.txt', sep='\t')
-        node_df = pd.read_csv('node_raw_data/{}/'.format(dataset) + 'out1_node_feature_label.txt', sep='\t')
-        feature = node_df[node_df.columns[1]]
-        y = node_df[node_df.columns[2]]
-
-        num_nodes = len(y)
-        adj = np.zeros((num_nodes, num_nodes))
-
-        source = list(edge_df[edge_df.columns[0]])
-        target = list(edge_df[edge_df.columns[1]])
-
-        for i in range(len(source)):
-            adj[source[i], target[i]] = 1.
-            adj[target[i], source[i]] = 1.
-    
-        if dataset == 'actor':
-            # for sparse features
-            nfeat = 932
-            x = np.zeros((len(y), nfeat))
-
-            feature = list(feature)
-            feature = [feat.split(',') for feat in feature]
-            for ind, feat in enumerate(feature):
-                for ff in feat:
-                    x[ind, int(ff)] = 1.
-
-            x = feature_normalize(x)
-        else:
-            feature = list(feature)
-            feature = [feat.split(',') for feat in feature]
-            new_feat = []
-
-            for feat in feature:
-                new_feat.append([int(f) for f in feat])
-            x = np.array(new_feat)
-            x = feature_normalize(x)
-
-        e, u = eigen_decompositon(adj)
-
-        e = torch.FloatTensor(e)
-        u = torch.FloatTensor(u)
-        x = torch.FloatTensor(x)
-        y = torch.LongTensor(y)
-
-        torch.save([e, u, x, y],  'data/{}.pt'.format(dataset))
-
+    torch.save([e, u, x, y],  'data/{}.pt'.format(dataset))
 
 if __name__ == '__main__':
-    #generate_node_data('cora')
-    #generate_node_data('citeseer')
-    #generate_node_data('photo')
+    seed_everything(42)
+    # generate_node_data('cora')
+    # generate_node_data('citeseer')
+    # generate_node_data('bookhis')
+    # generate_node_data('pubmed')
+    # generate_node_data('wikics')
+    # generate_node_data('cornell')
+    # generate_node_data('texas')
+    # generate_node_data('washington')
+    # generate_node_data('wisconsin')
+    # generate_node_data('bookchild')
+    # generate_node_data('sportsfit')
+    # add
+    # generate_node_data('amazon_ratings')
+    # generate_node_data('computers')
+    # generate_node_data('dblp')
+    # generate_node_data('tolokers')
+    # generate_node_data('photo')
+    # generate_node_data('arxiv')
+    # generate_node_data('arxivyear')
+    # generate_node_data('products')
     #generate_node_data('chameleon')
     #generate_node_data('squirrel')
-    #generate_node_data('actor')
-    generate_node_data('penn')
+    # generate_node_data('actor')
+    # generate_node_data('penn')
+    # generate_node_data('arxiv')
 
